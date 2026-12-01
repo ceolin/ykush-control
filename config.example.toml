@@ -1,0 +1,30 @@
+# ykush-control configuration
+#
+# Looked up in this order:
+#   --config FILE
+#   $YKUSH_CONTROL_CONFIG
+#   $XDG_CONFIG_HOME/ykush-control/config.toml (~/.config/ykush-control/config.toml)
+#   /etc/ykush-control/config.toml
+#
+# Get board serials with: ykushcmd -l   (or: ykushcmd ykush3 -l)
+
+# One table per board. "model" is the ykushcmd board name:
+# ykush (default), ykush3 or ykushxs.
+[boards.bench1]
+serial = "YK12345"
+
+[boards.bench2]
+serial = "Y3N10673"
+model = "ykush3"
+
+[boards.xs]
+serial = "YKX0001"
+model = "ykushxs"
+
+# One entry per device: the board it hangs off and the port (1, 2, 3 or a
+# for all ports). YKUSHXS boards have a single port, so "port" is omitted.
+[devices]
+frdm_k64f = { board = "bench1", port = 1 }
+nrf52840dk = { board = "bench1", port = 2 }
+rpi4 = { board = "bench2", port = 3 }
+stm32_disco = { board = "xs" }

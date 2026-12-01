@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Flavio Ceolin
+"""Control power of YKUSH-attached devices by alias, using ykushcmd."""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+MODELS = ("ykush", "ykush3", "ykushxs")
+SINGLE_PORT_MODELS = ("ykushxs",)
+
+CONFIG_PATHS = (
+    Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    / "ykush-control"
+    / "config.toml",
+    Path("/etc/ykush-control/config.toml"),
+)
+
+ALL_BOARDS = object()
+
+COMMANDS = {"up": "up", "down": "down", "cycle": "cycle",
+            "status": "status", "list": "list"}
+
+
+def die(msg):
+    print(f"ykush-control: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def find_config(explicit):
+    if explicit:
+        return Path(explicit)
+    env = os.environ.get("YKUSH_CONTROL_CONFIG")
+    if env:
+        return Path(env)
+    for path in CONFIG_PATHS:
+        if path.is_file():
+            return path
+    die("no config file found; tried "
+        + ", ".join(str(p) for p in CONFIG_PATHS))
+
+
+def load_config(path):
+    try:
+        with open(path, "rb") as f:
+            cfg = tomllib.load(f)
+    except OSError as e:
+        die(f"cannot read {path}: {e.strerror}")
+    except tomllib.TOMLDecodeError as e:
+        die(f"{path}: {e}")
+
+    boards = cfg.get("boards", {})
+    devices = cfg.get("devices", {})
+
+    for name, board in boards.items():
+        if "serial" not in board:
+            die(f"{path}: board '{name}' has no serial")
+        model = board.setdefault("model", "ykush")
+        if model not in MODELS:
+            die(f"{path}: board '{name}' has unknown model '{model}' "
+                f"(expected one of: {', '.join(MODELS)})")
+
+    for alias, dev in devices.items():
+        board = dev.get("board")
+        if board not in boards:
+            die(f"{path}: device '{alias}' refers to unknown board '{board}'")
+        if boards[board]["model"] not in SINGLE_PORT_MODELS:
+            port = str(dev.get("port", ""))
+            if port not in ("1", "2", "3", "a"):
+                die(f"{path}: device '{alias}' needs port 1, 2, 3 or a")
+
+    return boards, devices
+
+
+def ykushcmd(board, dev, flag):
+    args = ["ykushcmd", board["model"], "-s", str(board["serial"]), flag]
+    if board["model"] not in SINGLE_PORT_MODELS:
+        args.append(str(dev["port"]))
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def run(board, dev, flag):
+    res = ykushcmd(board, dev, flag)
+    lines = []
+    for line in (res.stdout + "\n" + res.stderr).splitlines():
+        if line.strip() and line.strip() not in lines:
+            lines.append(line.strip())
+    out = "\n".join(lines)
+    # ykushcmd tends to exit 0 even on failure, so check the output too.
+    lower = out.lower()
+    if res.returncode != 0 or any(
+            s in lower for s in ("unable", "not found", "error")):
+        die(out or f"ykushcmd exited with status {res.returncode}")
+    return out
+
+
+def lookup(alias, boards, devices):
+    if alias not in devices:
+        die(f"unknown device '{alias}' (see 'ykush-control list')")
+    dev = devices[alias]
+    return boards[dev["board"]], dev
+
+
+def port_state(board, port):
+    out = run(board, {"port": port}, "-g")
+    m = re.search(r"\b(ON|OFF)\b", out)
+    return m.group(1) if m else "?"
+
+
+def cmd_status(boards, devices, alias):
+    if alias is None:
+        names = list(boards)
+    else:
+        names = [lookup(alias, boards, devices)[1]["board"]]
+
+    ports = ["1", "2", "3"]
+    header = ["Board"] + [f"Port {p}" for p in ports]
+    rows = []
+    for name in names:
+        board = boards[name]
+        nports = 1 if board["model"] in SINGLE_PORT_MODELS else len(ports)
+        row = [f"{name} ({board['serial']})"]
+        for port in ports:
+            if int(port) > nports:
+                row.append("-")
+                continue
+            cell = port_state(board, port)
+            here = [a for a, d in devices.items() if d["board"] == name
+                    and str(d.get("port", "1")) in (port, "a")]
+            if here:
+                cell += f" ({', '.join(sorted(here))})"
+            row.append(cell)
+        rows.append(row)
+
+    widths = [max(len(r[i]) for r in [header] + rows)
+              for i in range(len(header))]
+
+    def line(cells):
+        return "| " + " | ".join(c.ljust(w) for c, w in
+                                 zip(cells, widths)) + " |"
+
+    print(line(header))
+    print("|" + "|".join("-" * (w + 2) for w in widths) + "|")
+    for row in rows:
+        print(line(row))
+
+
+def cmd_list(boards, devices):
+    width = max((len(a) for a in devices), default=0)
+    for alias, dev in sorted(devices.items()):
+        board = boards[dev["board"]]
+        port = dev.get("port", "-")
+        print(f"{alias:<{width}}  {dev['board']} ({board['model']} "
+              f"{board['serial']}) port {port}")
+
+
+def parse_args(argv):
+    # Allow "ykush-control up alias" as well as "ykush-control -u alias".
+    argv = list(argv)
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("-C", "--config", "-w", "--wait"):
+            i += 2
+            continue
+        if argv[i] in COMMANDS:
+            argv[i] = f"--{argv[i]}"
+            break
+        i += 1
+
+    p = argparse.ArgumentParser(
+        prog="ykush-control",
+        description="Switch power of devices attached to YKUSH boards "
+                    "by alias.")
+    p.add_argument("-C", "--config", help="configuration file")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("-u", "--up", metavar="ALIAS", help="power the device on")
+    g.add_argument("-d", "--down", metavar="ALIAS",
+                   help="power the device off")
+    g.add_argument("-c", "--cycle", metavar="ALIAS",
+                   help="power the device off and on again")
+    g.add_argument("-g", "--status", metavar="ALIAS", nargs="?",
+                   const=ALL_BOARDS,
+                   help="show port power states as a table, for all "
+                        "configured boards or only the board ALIAS is on")
+    g.add_argument("-l", "--list", action="store_true",
+                   help="list configured devices")
+    p.add_argument("-w", "--wait", type=float, default=1.0,
+                   help="seconds to wait between off and on for --cycle "
+                        "(default: 1)")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if not shutil.which("ykushcmd"):
+        die("ykushcmd not found in PATH")
+
+    boards, devices = load_config(find_config(args.config))
+
+    if args.list:
+        cmd_list(boards, devices)
+    elif args.up:
+        run(*lookup(args.up, boards, devices), "-u")
+    elif args.down:
+        run(*lookup(args.down, boards, devices), "-d")
+    elif args.cycle:
+        board, dev = lookup(args.cycle, boards, devices)
+        run(board, dev, "-d")
+        time.sleep(args.wait)
+        run(board, dev, "-u")
+    elif args.status:
+        alias = None if args.status is ALL_BOARDS else args.status
+        cmd_status(boards, devices, alias)
+
+
+if __name__ == "__main__":
+    main()
